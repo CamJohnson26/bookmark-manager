@@ -66,7 +66,7 @@ def get_vector_state(url_id: int) -> dict | None:
         cursor = conn.cursor()
         cursor.execute(
             """
-            SELECT url_id, summary_hash, model, status, embedding IS NOT NULL, last_error
+            SELECT url_id, summary_hash, model, status, embedding IS NOT NULL, last_error, embedding_policy
             FROM bookmark_summary_vectors
             WHERE url_id = %s
             """,
@@ -83,6 +83,7 @@ def get_vector_state(url_id: int) -> dict | None:
             "status": row[3],
             "has_embedding": bool(row[4]),
             "last_error": row[5],
+            "embedding_policy": row[6],
         }
     finally:
         if conn:
@@ -97,7 +98,7 @@ def get_vector_states() -> dict[int, dict]:
         cursor = conn.cursor()
         cursor.execute(
             """
-            SELECT url_id, summary_hash, model, status, embedding IS NOT NULL
+            SELECT url_id, summary_hash, model, status, embedding IS NOT NULL, embedding_policy, bulk_job_enqueued
             FROM bookmark_summary_vectors
             """
         )
@@ -110,6 +111,8 @@ def get_vector_states() -> dict[int, dict]:
                 "model": row[2],
                 "status": row[3],
                 "has_embedding": bool(row[4]),
+                "embedding_policy": row[5],
+                "bulk_job_enqueued": row[6],
             }
             for row in rows
         }
@@ -118,7 +121,9 @@ def get_vector_states() -> dict[int, dict]:
             connection_pool.putconn(conn)
 
 
-def upsert_ready_vector(url_id: int, summary_hash: str, model: str, embedding: list[float]) -> None:
+def upsert_ready_vector(
+    url_id: int, summary_hash: str, model: str, embedding: list[float], *, embedding_policy: str
+) -> None:
     connection_pool = get_vector_connection_pool()
     conn = None
     vector_literal = format_vector_literal(embedding)
@@ -128,18 +133,20 @@ def upsert_ready_vector(url_id: int, summary_hash: str, model: str, embedding: l
         cursor.execute(
             """
             INSERT INTO bookmark_summary_vectors (
-                url_id, summary_hash, model, status, embedding, last_error, embedded_at
+                url_id, summary_hash, model, status, embedding, last_error, embedded_at, embedding_policy
             )
-            VALUES (%s, %s, %s, 'ready', %s::vector, NULL, now())
+            VALUES (%s, %s, %s, 'ready', %s::vector, NULL, now(), %s)
             ON CONFLICT (url_id) DO UPDATE SET
                 summary_hash = EXCLUDED.summary_hash,
                 model = EXCLUDED.model,
                 status = 'ready',
                 embedding = EXCLUDED.embedding,
+                embedding_policy = EXCLUDED.embedding_policy,
+                bulk_job_enqueued = FALSE,
                 last_error = NULL,
                 embedded_at = now()
             """,
-            [int(url_id), summary_hash, model, vector_literal],
+            [int(url_id), summary_hash, model, vector_literal, embedding_policy],
         )
         conn.commit()
         cursor.close()
@@ -167,6 +174,7 @@ def upsert_error_vector(url_id: int, model: str, error_message: str) -> None:
             ON CONFLICT (url_id) DO UPDATE SET
                 model = EXCLUDED.model,
                 status = 'error',
+                bulk_job_enqueued = FALSE,
                 last_error = EXCLUDED.last_error
             """,
             [int(url_id), model, error_message[:1000]],
@@ -182,40 +190,41 @@ def upsert_error_vector(url_id: int, model: str, error_message: str) -> None:
             connection_pool.putconn(conn)
 
 
-def mark_vectors_pending(url_ids: list[int], model: str) -> int:
-    if not url_ids:
-        return 0
+@contextmanager
+def claim_bulk_embedding_jobs(url_ids: list[int], model: str):
+    """Commit pending rows only after the caller confirms publishing the batch."""
     connection_pool = get_vector_connection_pool()
-    conn = None
+    conn = connection_pool.getconn()
     try:
-        conn = connection_pool.getconn()
-        cursor = conn.cursor()
-        cursor.execute(
-            """
-            INSERT INTO bookmark_summary_vectors (
-                url_id, model, status, last_error, requested_at
-            )
-            SELECT unnest(%s::int[]), %s, 'pending', NULL, now()
-            ON CONFLICT (url_id) DO UPDATE SET
-                status = 'pending',
-                last_error = NULL,
-                requested_at = now()
-            WHERE bookmark_summary_vectors.status <> 'pending'
-               OR bookmark_summary_vectors.requested_at < now() - interval '10 minutes'
-            """,
-            [list(map(int, url_ids)), model],
-        )
-        changed = cursor.rowcount
-        conn.commit()
-        cursor.close()
-        return changed
-    except Exception:
-        if conn:
-            conn.rollback()
-        raise
+        with conn:
+            with conn.cursor() as cursor:
+                cursor.execute(
+                    """
+                    INSERT INTO bookmark_summary_vectors (
+                        url_id, model, status, requested_at, bulk_job_enqueued
+                    )
+                    SELECT url_id, %s, 'pending', now(), TRUE
+                    FROM unnest(%s::int[]) AS candidate(url_id)
+                    ORDER BY url_id
+                    ON CONFLICT (url_id) DO UPDATE SET
+                        model = EXCLUDED.model,
+                        status = 'pending',
+                        last_error = NULL,
+                        requested_at = now(),
+                        bulk_job_enqueued = TRUE
+                    WHERE bookmark_summary_vectors.status <> 'pending'
+                       OR (NOT bookmark_summary_vectors.bulk_job_enqueued AND (
+                           bookmark_summary_vectors.requested_at IS NULL OR
+                           bookmark_summary_vectors.requested_at < now() - interval '10 minutes'
+                       ))
+                    RETURNING url_id
+                    """,
+                    [model, url_ids],
+                )
+                claimed_ids = [row[0] for row in cursor.fetchall()]
+            yield claimed_ids
     finally:
-        if conn:
-            connection_pool.putconn(conn)
+        connection_pool.putconn(conn)
 
 
 def delete_vectors(url_ids: list[int]) -> int:

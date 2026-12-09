@@ -1,4 +1,5 @@
 import json
+import threading
 import unittest
 from contextlib import nullcontext
 from unittest.mock import patch
@@ -147,19 +148,24 @@ class EmbedSyncAndWorkerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(counts["pruned"], 0)
         embed_fn.assert_called_once()
         upsert_fn.assert_called_once_with(
-            2, compute_summary_hash("Changed"), sync.DEFAULT_EMBEDDING_MODEL, fake_vec
+            2, compute_summary_hash("Changed"), sync.DEFAULT_EMBEDDING_MODEL, fake_vec,
+            embedding_policy=sync.SINGLE_EMBEDDING_POLICY,
         )
 
-    async def test_embed_worker_fans_out_sync_jobs(self):
+    async def test_embed_worker_schedules_sync_off_loop_before_ack(self):
         message = FakeMessage(json.dumps({"action": "sync", "force": False}).encode())
-        with patch.object(embed_url_queue, "get_embedding_candidate_ids", return_value=[4, 5]), \
-             patch.object(embed_url_queue, "mark_vectors_pending") as mark, \
-             patch.object(embed_url_queue, "publish_message") as publish:
+        event_loop_thread = threading.get_ident()
+
+        def schedule(*, force, stopped):
+            self.assertFalse(force)
+            self.assertFalse(stopped.is_set())
+            self.assertFalse(message.acked)
+            self.assertNotEqual(threading.get_ident(), event_loop_thread)
+
+        with patch.object(embed_url_queue, "schedule_embedding_sync", side_effect=schedule) as scheduler:
             await embed_url_queue.bookmark_manager_embed_url_callback(message)
         self.assertTrue(message.acked)
-        mark.assert_called_once()
-        self.assertEqual(publish.call_count, 2)
-        publish.assert_any_call(json.dumps({"url_id": 4, "force": False}), "bookmark_manager_embed_url")
+        scheduler.assert_called_once()
 
     async def test_embed_worker_acks_and_rejects(self):
         ok_msg = FakeMessage(json.dumps({"url_id": 5, "force": False}).encode())
@@ -170,7 +176,7 @@ class EmbedSyncAndWorkerTests(unittest.IsolatedAsyncioTestCase):
         fn.assert_called_once_with(5, force=False)
 
         bad_msg = FakeMessage(json.dumps({"action": "sync", "force": False}).encode())
-        with patch.object(embed_url_queue, "get_embedding_candidate_ids",
+        with patch.object(embed_url_queue, "schedule_embedding_sync",
                           side_effect=RuntimeError("database offline")):
             await embed_url_queue.bookmark_manager_embed_url_callback(bad_msg)
         self.assertFalse(bad_msg.acked)

@@ -29,6 +29,7 @@ _connection_pool = None
 _channel_pool = None
 _max_retries = 3
 _retry_delay = 1  # seconds
+BROKER_CLOSE_TIMEOUT_SECONDS = 5
 
 
 def with_connection_retry(func: Callable) -> Callable:
@@ -157,18 +158,6 @@ async def wait_for_close(channel):
     except Exception as e:
         logger.error(f"Error in wait_for_close: {e}")
 
-import asyncio
-import aio_pika
-import logging
-
-logger = logging.getLogger(__name__)
-
-# Global variables to store queue information for reconnection
-_global_queues = []
-_global_channel = None
-_global_connection = None
-
-
 async def setup_consumers(channel, queues):
     """Set up consumers for all queues"""
     for queue_name, callback in queues:
@@ -202,36 +191,18 @@ async def setup_consumers(channel, queues):
 
 
 async def on_reconnect(connection):
-    """Callback to re-establish consumers after reconnection"""
-    global _global_channel, _global_queues
-
-    logger.warning(f"Reconnected Successfully: {connection}")
-
-    try:
-        # Create a new channel
-        _global_channel = await connection.channel()
-
-        # Set QoS for fair dispatch
-        await _global_channel.set_qos(prefetch_count=1)
-
-        # Re-establish all consumers
-        await setup_consumers(_global_channel, _global_queues)
-        logger.info("All consumers re-established after reconnection")
-
-    except Exception as e:
-        logger.error(f"Error re-establishing consumers after reconnection: {e}")
+    # connect_robust restores channels, QoS, and consumers before invoking this
+    # callback. Registering again here accumulates consumers on every reconnect.
+    logger.info("RabbitMQ reconnected; robust consumers restored")
 
 
 async def setup_rabbitmq(queues: list[tuple[str, callable]]):
     """Setup RabbitMQ connection, channel, queues, and consumers with robust error handling"""
-    global _global_queues, _global_channel, _global_connection
-
     logger.info("Setting up RabbitMQ connection and channel")
+    connection = None
+    ready = False
 
     try:
-        # Store queues globally for reconnection handling
-        _global_queues = queues
-
         # Robust connection handles reconnects, re-declarations, and heartbeats automatically
         connection = await aio_pika.connect_robust(
             host=RABBITMQ_URL,
@@ -241,12 +212,7 @@ async def setup_rabbitmq(queues: list[tuple[str, callable]]):
             heartbeat=60,
         )
 
-        # Store connection globally
-        _global_connection = connection
-
-        # Create a channel
         channel = await connection.channel()
-        _global_channel = channel
 
         # Set QoS early for fair dispatch
         await channel.set_qos(prefetch_count=1)
@@ -263,10 +229,11 @@ async def setup_rabbitmq(queues: list[tuple[str, callable]]):
 
         connection.close_callbacks.add(on_close)
 
-        # Use the proper reconnect callback that re-establishes consumers
+        # Log reconnects; aio-pika restores the existing consumers.
         connection.reconnect_callbacks.add(on_reconnect)
 
         logger.info("RabbitMQ setup completed successfully")
+        ready = True
         return connection, channel
 
     except aio_pika.exceptions.AMQPConnectionError as e:
@@ -275,6 +242,16 @@ async def setup_rabbitmq(queues: list[tuple[str, callable]]):
     except Exception:
         logger.exception("Unexpected error in setup_rabbitmq")
         raise
+    finally:
+        if connection is not None and not ready:
+            await close_worker_connection(connection)
+
+
+async def close_worker_connection(connection):
+    try:
+        await asyncio.wait_for(connection.close(), timeout=BROKER_CLOSE_TIMEOUT_SECONDS)
+    except Exception:
+        logger.exception('Failed to close RabbitMQ worker connection')
 
 
 

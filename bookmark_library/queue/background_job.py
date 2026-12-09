@@ -5,7 +5,7 @@ import time
 import concurrent.futures
 from threading import Event
 
-from bookmark_library.queue.rabbitmq import setup_rabbitmq
+from bookmark_library.queue.rabbitmq import close_worker_connection, setup_rabbitmq
 from bookmark_library.queue.workers.embed_url_queue import get_bookmark_manager_embed_url_queue
 from bookmark_library.queue.workers.ingest_url_queue import get_bookmark_manager_ingest_url_queue
 from bookmark_library.queue.workers.summarize_url_queue import get_bookmark_manager_summarize_url_queue
@@ -18,7 +18,80 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
-# Global variables for thread management
+STARTUP_TIMEOUT_SECONDS = 30
+DRAIN_TIMEOUT_SECONDS = 10
+
+
+def get_worker_queues():
+    return [
+        get_bookmark_manager_ingest_url_queue(),
+        get_bookmark_manager_summarize_url_queue(),
+        get_bookmark_manager_embed_url_queue(),
+    ]
+
+
+async def run_worker_service(stop: asyncio.Event):
+    """Run the service consumers on the main loop and drain on shutdown."""
+    active = set()
+
+    def track(callback):
+        async def consume(message):
+            if stop.is_set():
+                # Leave deliveries received during shutdown unacknowledged.
+                # Closing the connection returns them to RabbitMQ.
+                return
+            task = asyncio.current_task()
+            active.add(task)
+            try:
+                await callback(message)
+            finally:
+                active.discard(task)
+        return consume
+
+    queues = [(name, track(callback)) for name, callback in get_worker_queues()]
+    setup = asyncio.create_task(setup_rabbitmq(queues))
+    stopping = asyncio.create_task(stop.wait())
+    connection = None
+    healthcheck = None
+    try:
+        done, _ = await asyncio.wait(
+            (setup, stopping), timeout=STARTUP_TIMEOUT_SECONDS, return_when=asyncio.FIRST_COMPLETED
+        )
+        if setup in done:
+            connection, _ = setup.result()
+        elif stop.is_set():
+            return
+        else:
+            raise TimeoutError('RabbitMQ startup did not finish in time')
+
+        if not stop.is_set():
+            healthcheck = asyncio.create_task(get_healthcheck_task())
+            logger.info('Bookmark worker ready')
+            await stopping
+    finally:
+        stop.set()
+        logger.info('Stopping bookmark worker')
+        stopping.cancel()
+        if healthcheck is not None:
+            healthcheck.cancel()
+        if not setup.done():
+            setup.cancel()
+        await asyncio.gather(*(task for task in (setup, stopping, healthcheck) if task is not None),
+                             return_exceptions=True)
+        if connection is None and not setup.cancelled() and setup.exception() is None:
+            connection, _ = setup.result()
+        if active:
+            _, pending = await asyncio.wait(active, timeout=DRAIN_TIMEOUT_SECONDS)
+            if pending:
+                logger.warning('Shutdown grace period expired with %s unfinished job(s)', len(pending))
+                for task in pending:
+                    task.cancel()
+        if connection is not None:
+            await close_worker_connection(connection)
+        logger.info('Bookmark worker consumers stopped')
+
+
+# Global variables for the interactive CLI's background thread
 _executor = None
 _stop_event = Event()
 _loop = None
@@ -67,11 +140,7 @@ def initialize_queues_and_tasks(loop: asyncio.AbstractEventLoop):
     """Initialize queues and tasks in the event loop"""
     try:
         # Set up queues
-        queues = [
-            get_bookmark_manager_ingest_url_queue(),
-            get_bookmark_manager_summarize_url_queue(),
-            get_bookmark_manager_embed_url_queue(),
-        ]
+        queues = get_worker_queues()
 
         # Schedule the RabbitMQ setup function to run in the event loop
         setup_task = asyncio.run_coroutine_threadsafe(setup_rabbitmq(queues), loop)

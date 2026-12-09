@@ -10,6 +10,9 @@ Environment=PATH=PATH_PLACEHOLDER/.venv/bin:/usr/local/bin:/usr/bin:/bin
 ExecStart=PATH_PLACEHOLDER/.venv/bin/python3 -u PATH_PLACEHOLDER/main.py
 Restart=on-failure
 RestartSec=5
+# Signal the main process first; only kill remaining children at forced shutdown.
+KillMode=mixed
+TimeoutStopSec=30s
 StandardOutput=journal
 StandardError=journal
 

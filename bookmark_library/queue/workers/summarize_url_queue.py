@@ -1,6 +1,7 @@
 """This module contains the queue name and callback function
 """
 
+import asyncio
 import json
 import logging
 import aio_pika
@@ -42,7 +43,7 @@ async def bookmark_manager_summarize_url_callback(message: aio_pika.IncomingMess
             try:
                 # Step 1: Get base fields
                 logger.debug(f"Getting base fields for {url}")
-                new_urls = get_url_base_fields([url_obj])
+                new_urls = await asyncio.to_thread(get_url_base_fields, [url_obj])
                 url_obj = new_urls[0]
                 update_record(url_obj)
 
@@ -53,7 +54,7 @@ async def bookmark_manager_summarize_url_callback(message: aio_pika.IncomingMess
 
                 # Step 2: Get summary fields
                 logger.debug(f"Getting summary fields for {url}")
-                new_urls = get_url_summary_fields([url_obj])
+                new_urls = await asyncio.to_thread(get_url_summary_fields, [url_obj])
                 url_obj = new_urls[0]
                 update_record(url_obj)
 

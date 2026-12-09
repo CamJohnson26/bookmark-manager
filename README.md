@@ -3,7 +3,7 @@
 
 ## Next Steps
 - [x] Implement health checks
-- [ ] No ollama error handling, and not using the recursive summarization
+- [ ] Improve Ollama failure monitoring and retry workflows
 - [ ] Move off of transformers to Ollama
 - [ ] Add tags to bookmark summary
 - [ ] Implement embeddings for comparisons
@@ -94,11 +94,15 @@ The application is set up to start automatically when the server boots up using 
 - Automatically restarts the application if it crashes
 - Logs output to the app.log file in the application directory
 
-## Bookmark embeddings
+## Summaries and bookmark embeddings
 
-Bookmark embeddings use `embeddinggemma` by default and the existing pgvector database. Bookmarks and the existing Stella book vectors use different models and cannot be compared directly. Configure `VECTOR_DATABASE_URL` in the worker's production environment; it must point to the same vector database as `worker-api`. Set `BOOKMARK_EMBEDDING_MODEL` consistently in both services to choose another model. The Ollama server must support `/api/embed` and have the selected model installed. The default model has been tested with 768-dimensional vectors; inspect a small sample of results before backfilling the full library. Summaries exceeding the model's context limit fail instead of being silently truncated.
+Summarization prefers semantic article text over page navigation. Short articles use one Ollama call; long articles are summarized in chunks and combined into one Markdown summary. Calls run outside the queue event loop. The GPT-OSS chat request sets a 16,384-token context, uses low reasoning, and starts with a 2,048-token generation budget (including hidden reasoning). If Ollama reports that generation hit the limit, the worker discards the incomplete result and retries once with 4,096 tokens. The worker budgets at most 7,168 UTF-8 bytes per formatted prompt, a conservative bound rather than a token count.
 
-Before deploying the embedding worker or API, apply `bookmark_library/library_db/migrations/001_bookmark_summary_vectors.sql` to **the vector database**, not the bookmark database. Back up and verify the database target first. This is an additive migration.
+See `.env.sample` for the prompt size, chunk, round, call, and time limits. The default per-call chat timeout is 300 seconds, and the 1,200-second summary budget is checked around each call (it does not interrupt an in-flight request). If summarization fails or hits a limit, the message goes to the summarize dead-letter queue. A failed forced resummarization leaves the previous summary saved.
+
+Bookmark embeddings use `embeddinggemma` by default and the existing pgvector database. Bookmarks and the existing Stella book vectors use different models and cannot be compared directly. Configure `VECTOR_DATABASE_URL` in the worker's production environment; it must point to the same vector database as `worker-api`. Set `BOOKMARK_EMBEDDING_MODEL` consistently in both services to choose another model. The Ollama server must support `/api/embed` and have the selected model installed. The default model has been tested with 768-dimensional vectors; inspect a small sample of results before backfilling the full library. When Ollama rejects a summary for exceeding the embedding context, the worker splits it near paragraph or word boundaries, embeds all chunks with truncation disabled, then weights the vectors by chunk length and normalizes the result. The aggregate is a retrieval heuristic and can rank differently from a single embedding. If a chunk fails or a limit is reached, the worker saves no partial vector.
+
+Before deploying this worker, apply [`002_bookmark_embedding_policy.sql`](bookmark_library/library_db/migrations/002_bookmark_embedding_policy.sql) and [`003_bookmark_bulk_jobs.sql`](bookmark_library/library_db/migrations/003_bookmark_bulk_jobs.sql), in order, to **the vector database**, not the bookmark database. For a fresh install, apply [`001_bookmark_summary_vectors.sql`](bookmark_library/library_db/migrations/001_bookmark_summary_vectors.sql) first. Back up and verify the target before applying migrations. Existing successful single-vector embeddings do not need to be rebuilt. A normal backfill retries failed embeddings and regenerates obsolete policies.
 
 After deploying the worker, backfill from the server using its production environment:
 
@@ -109,7 +113,7 @@ cd ~/bookmark-manager
 .venv/bin/python scripts/backfill_bookmark_embeddings.py
 ```
 
-The script skips current embeddings and recalculates missing or stale summaries. It does not automatically delete orphaned vectors. It reports failures and exits nonzero on error; it can be rerun. `--force` recalculates every eligible bookmark. The frontend's Update Embeddings action queues the same sync via RabbitMQ. Embedding counts are a useful coverage signal, not proof that every vector is current: a summary can change without changing the total.
+The script skips current embeddings and recalculates missing or stale summaries. It does not automatically delete orphaned vectors. It reports failures and exits nonzero on error; it can be rerun. `--force` recalculates every eligible bookmark. The frontend's Update Embeddings action asks the worker to enqueue one job per eligible bookmark. The worker publishes in batches using a separate connection with publisher confirms, and skips bulk jobs that are already queued. An interrupted batch can still leave a few duplicate messages if a publish succeeded just before the connection or database transaction failed. To recover work lost by purging the embedding queue, use the backfill script directly; a purge does not clear confirmed-job markers in the database. Embedding counts are a useful coverage signal, not proof that every vector is current: a summary can change without changing the total.
 
 ## Health Checks
 The application includes a periodic health check system that pings an external healthcheck endpoint every 15 minutes. This helps monitor that the application is still running properly.
@@ -151,8 +155,10 @@ You can manage the service using standard systemd commands:
 
 6. View logs:
    ```
-   tail -f /home/cameron/bookmark-manager/app.log
+   sudo journalctl -u bookmark-manager.service -f
    ```
+
+On stop or restart, the worker stops starting new jobs and gives active ones up to 10 seconds to finish. It then closes its RabbitMQ connection so unacknowledged deliveries can be retried. A blocking request may still be running in a Python thread; the systemd unit caps the stop at 30 seconds. Install the updated unit and reload systemd when deploying this change (`deploy.sh` does both).
 
 # Old notes
 Install python dev tools: `sudo apt-get install python3-dev`

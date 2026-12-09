@@ -19,10 +19,8 @@ async def healthcheck_ping():
     to verify that the application is still running.
     """
     try:
-        session = requests.Session()
-        session.verify = ssl.get_default_verify_paths().cafile or ssl.get_default_verify_paths().capath
-
-        response = session.get(HEALTHCHECK_URL, timeout=10)
+        verify = ssl.get_default_verify_paths().cafile or ssl.get_default_verify_paths().capath
+        response = await asyncio.to_thread(requests.get, HEALTHCHECK_URL, timeout=10, verify=verify)
         print(f" [x] Healthcheck ping sent to {HEALTHCHECK_URL}, status: {response.status_code}")
         return True
     except Exception as e:

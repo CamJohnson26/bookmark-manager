@@ -1,19 +1,15 @@
 """RabbitMQ worker for bookmark summary embeddings."""
 
 import asyncio
-import json
 import logging
+from threading import Event
+
 import aio_pika
 
-from bookmark_library.embeddings.sync import (
-    embed_bookmark_by_id,
-    embed_bookmark_by_url,
-    get_embedding_candidate_ids,
-)
+from bookmark_library.embeddings.sync import embed_bookmark_by_id, embed_bookmark_by_url
+from bookmark_library.queue.embedding_bulk import schedule_embedding_sync
 from bookmark_library.queue.messages import parse_embed_message
 from bookmark_library.queue.queue_names import EMBED_URL_QUEUE_NAME
-from bookmark_library.queue.rabbitmq import publish_message
-from bookmark_library.vector_db.db_actions import DEFAULT_EMBEDDING_MODEL, mark_vectors_pending
 
 logger = logging.getLogger(__name__)
 
@@ -25,18 +21,14 @@ async def bookmark_manager_embed_url_callback(message: aio_pika.IncomingMessage)
         force = payload["force"]
 
         if action == "sync":
-            logger.info(f"Embedding sync requested (force={force})")
-            candidate_ids = await asyncio.to_thread(
-                get_embedding_candidate_ids, force=force
-            )
-            if candidate_ids:
-                mark_vectors_pending(candidate_ids, DEFAULT_EMBEDDING_MODEL)
-            for url_id in candidate_ids:
-                publish_message(
-                    json.dumps({"url_id": url_id, "force": force}),
-                    EMBED_URL_QUEUE_NAME,
-                )
-            logger.info(f"Embedding sync queued {len(candidate_ids)} bookmark(s)")
+            logger.info('Embedding sync requested (force=%s, redelivered=%s)',
+                        force, getattr(message, 'redelivered', False))
+            stopped = Event()
+            try:
+                await asyncio.to_thread(schedule_embedding_sync, force=force, stopped=stopped)
+            except asyncio.CancelledError:
+                stopped.set()
+                raise
         elif "url_id" in payload:
             url_id = payload["url_id"]
             logger.info(f"Embedding received for url_id={url_id} (force={force})")
