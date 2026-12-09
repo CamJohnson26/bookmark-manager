@@ -1,148 +1,79 @@
 #!/bin/bash
 
-# Deployment script for bookmark-manager
 # Usage: ./deploy.sh <destination_server> <destination_path> [env_file]
-# Example: ./deploy.sh user@example.com /home/user/bookmark-manager .env.production
+set -euo pipefail
 
-# Enable command echo for debugging
-set -x
-
-# Don't exit on error, we'll handle errors manually
-# set -e
-
-# Check arguments
-if [ $# -lt 2 ]; then
-    echo "Usage: $0 <destination_server> <destination_path> [env_file]"
-    echo "Example: $0 user@example.com /home/user/bookmark-manager .env.production"
+if [ "$#" -lt 2 ]; then
+    echo "Usage: $0 <destination_server> <destination_path> [env_file]" >&2
     exit 1
 fi
 
 DESTINATION_SERVER=$1
 DESTINATION_PATH=$2
-ENV_FILE=${3:-.env}  # Default to .env if not specified
+ENV_FILE=${3:-.env}
 
-# SSH connection sharing options to avoid multiple password prompts
-SSH_OPTS="-o ControlMaster=auto -o ControlPath=/tmp/ssh_mux_%h_%p_%r -o ControlPersist=1h"
-
-# Check if env file exists
 if [ ! -f "$ENV_FILE" ]; then
-    echo "Error: Environment file $ENV_FILE not found!"
+    echo "Error: Environment file $ENV_FILE not found!" >&2
     exit 1
 fi
 
-echo "Deploying to $DESTINATION_SERVER:$DESTINATION_PATH..."
+# Authenticate up front, then reuse the private socket for ssh, scp, and rsync.
+SSH_DIR=$(mktemp -d "${TMPDIR:-/tmp}/bookmark-deploy.XXXXXXXX")
+SSH_SOCKET="$SSH_DIR/control"
+cleanup() {
+    ssh -S "$SSH_SOCKET" -O exit "$DESTINATION_SERVER" >/dev/null 2>&1 || true
+    rm -rf -- "$SSH_DIR"
+}
+trap cleanup EXIT
 
-# Kill any running instances of the application on the destination server
-echo "Stopping any running instances of the application..."
-if ! ssh $SSH_OPTS $DESTINATION_SERVER "pkill -f 'python3 $DESTINATION_PATH/main.py' || true"; then
-    echo "Warning: Failed to stop running instances, but continuing anyway..."
-fi
+SSH_OPTS=(-o "ControlPath=$SSH_SOCKET" -o BatchMode=yes)
+printf -v RSYNC_SSH 'ssh -o "ControlPath=%s" -o BatchMode=yes' "${SSH_SOCKET//\"/\"\"}"
+printf -v REMOTE_PATH '%q' "$DESTINATION_PATH"
 
-# Create destination directory if it doesn't exist
-echo "Creating destination directory if it doesn't exist..."
-if ! ssh $SSH_OPTS $DESTINATION_SERVER "mkdir -p $DESTINATION_PATH"; then
-    echo "Error: Failed to create destination directory. Exiting."
-    exit 1
-fi
+echo "Opening SSH connection to $DESTINATION_SERVER..."
+ssh -M -N -f -S "$SSH_SOCKET" "$DESTINATION_SERVER"
 
-# Transfer files to the destination server
-echo "Transferring files to the destination server..."
-if ! rsync -avz --exclude '.git' --exclude '.venv' --exclude '__pycache__' \
+echo "Transferring application files..."
+ssh "${SSH_OPTS[@]}" "$DESTINATION_SERVER" "mkdir -p -- $REMOTE_PATH"
+rsync -avz --protect-args --exclude '.git' --exclude '.venv' --exclude '__pycache__' \
     --exclude '*.pyc' --exclude '.idea' --exclude '.env*' \
-    -e "ssh $SSH_OPTS" \
-    ./ $DESTINATION_SERVER:$DESTINATION_PATH/; then
-    echo "Error: Failed to transfer files to the destination server. Exiting."
-    exit 1
-fi
+    -e "$RSYNC_SSH" ./ "$DESTINATION_SERVER:$DESTINATION_PATH/"
+scp "${SSH_OPTS[@]}" "$ENV_FILE" "$DESTINATION_SERVER:$DESTINATION_PATH/.env"
 
-# Transfer the environment file
-echo "Transferring environment file..."
-if ! scp $SSH_OPTS $ENV_FILE $DESTINATION_SERVER:$DESTINATION_PATH/.env; then
-    echo "Error: Failed to transfer environment file. Exiting."
-    exit 1
-fi
+# Keep all sudo calls on one remote terminal so they share sudo's credential cache.
+# Send the script as a command, not via stdin, so sudo can read from the terminal.
+REMOTE_SETUP=$(cat <<'REMOTE'
+set -euo pipefail
+cd -- "$1"
 
-# Install system dependencies on the destination server
-echo "Installing system dependencies..."
-if ! ssh $SSH_OPTS -t $DESTINATION_SERVER "cd $DESTINATION_PATH && bash setup.sh"; then
-    echo "Error: Failed to install system dependencies. Exiting."
-    exit 1
-fi
+echo "Installing system dependencies (sudo may prompt)..."
+bash setup.sh
 
-# Set up Python virtual environment and install dependencies
-echo "Setting up Python environment and installing dependencies..."
-if ! ssh $SSH_OPTS $DESTINATION_SERVER "cd $DESTINATION_PATH && \
-    python3 -m venv .venv && \
-    source .venv/bin/activate && \
-    pip install --upgrade pip && \
-    pip install --upgrade --force-reinstall -r requirements.txt"; then
-    echo "Error: Failed to set up Python environment or install dependencies. Exiting."
-    exit 1
-fi
+echo "Setting up Python environment..."
+python3 -m venv .venv
+.venv/bin/python -m pip install --upgrade pip
+.venv/bin/python -m pip install --upgrade --force-reinstall -r requirements.txt
 
-# Test the server's Firefox and geckodriver before installing or restarting the service unit.
 echo "Running headless Selenium smoke test..."
-if ! ssh $SSH_OPTS $DESTINATION_SERVER "cd $DESTINATION_PATH && timeout 60s .venv/bin/python scripts/selenium_smoke_test.py"; then
-    echo "Error: Headless Firefox could not start through Selenium. Check the server's Firefox and GECKODRIVER_PATH. Exiting."
+if ! timeout 60s .venv/bin/python scripts/selenium_smoke_test.py; then
+    echo "Error: Headless Firefox could not start through Selenium. Check the server's Firefox and GECKODRIVER_PATH." >&2
     exit 1
 fi
 
-# Set up systemd service for auto-start on boot
-echo "Setting up systemd service for auto-start on boot..."
-# Extract username from DESTINATION_SERVER (if in format username@hostname)
-if [[ $DESTINATION_SERVER == *"@"* ]]; then
-    USERNAME=$(echo $DESTINATION_SERVER | cut -d '@' -f 1)
-else
-    # If no username specified, use current user
-    USERNAME=$(whoami)
-fi
-
-# Transfer the service file
-echo "Transferring service file..."
-if ! scp $SSH_OPTS bookmark-manager.service $DESTINATION_SERVER:/tmp/bookmark-manager.service; then
-    echo "Error: Failed to transfer service file. Exiting."
-    exit 1
-fi
-
-# Replace placeholders in the service file
-echo "Replacing placeholders in service file..."
-if ! ssh $SSH_OPTS $DESTINATION_SERVER "sed -i 's|USER_PLACEHOLDER|$USERNAME|g' /tmp/bookmark-manager.service"; then
-    echo "Error: Failed to replace USER_PLACEHOLDER in service file. Exiting."
-    exit 1
-fi
-
-if ! ssh $SSH_OPTS $DESTINATION_SERVER "sed -i 's|PATH_PLACEHOLDER|$DESTINATION_PATH|g' /tmp/bookmark-manager.service"; then
-    echo "Error: Failed to replace PATH_PLACEHOLDER in service file. Exiting."
-    exit 1
-fi
-
-# Install the service file (requires sudo)
-echo "Installing systemd service (you may be prompted for sudo password)..."
-if ! ssh $SSH_OPTS -t $DESTINATION_SERVER "sudo mv /tmp/bookmark-manager.service /etc/systemd/system/"; then
-    echo "Error: Failed to move service file to systemd directory. Exiting."
-    exit 1
-fi
-
-if ! ssh $SSH_OPTS -t $DESTINATION_SERVER "sudo systemctl daemon-reload"; then
-    echo "Error: Failed to reload systemd daemon. Exiting."
-    exit 1
-fi
-
-if ! ssh $SSH_OPTS -t $DESTINATION_SERVER "sudo systemctl enable bookmark-manager.service"; then
-    echo "Error: Failed to enable bookmark-manager service. Exiting."
-    exit 1
-fi
-
-if ! ssh $SSH_OPTS -t $DESTINATION_SERVER "sudo systemctl stop bookmark-manager.service || true"; then
-    echo "Warning: Failed to stop existing bookmark-manager service, but continuing anyway..."
-fi
-
-if ! ssh $SSH_OPTS -t $DESTINATION_SERVER "sudo systemctl start bookmark-manager.service"; then
-    echo "Error: Failed to start bookmark-manager service. Exiting."
-    exit 1
-fi
+echo "Installing and restarting the systemd service..."
+unit=$(mktemp)
+trap 'rm -f -- "$unit"' EXIT
+# Escape characters meaningful in a sed replacement.
+path=$(printf '%s' "$PWD" | sed 's/[\&|]/\\&/g')
+sed -e "s|USER_PLACEHOLDER|$(id -un)|g" -e "s|PATH_PLACEHOLDER|$path|g" bookmark-manager.service > "$unit"
+sudo install -m 0644 "$unit" /etc/systemd/system/bookmark-manager.service
+sudo systemctl daemon-reload
+sudo systemctl enable bookmark-manager.service
+sudo systemctl restart bookmark-manager.service
+REMOTE
+)
+printf -v REMOTE_COMMAND 'bash -c %q bookmark-deploy %q' "$REMOTE_SETUP" "$DESTINATION_PATH"
+ssh -t "${SSH_OPTS[@]}" "$DESTINATION_SERVER" "$REMOTE_COMMAND"
 
 echo "Deployment completed successfully!"
-echo "Application is installed as a systemd service and will start automatically on boot"
-echo "Service status: ssh $DESTINATION_SERVER 'sudo systemctl status bookmark-manager.service'"
-echo "Check logs at journalctl"
+echo "Check logs with: ssh $DESTINATION_SERVER 'journalctl -u bookmark-manager.service'"

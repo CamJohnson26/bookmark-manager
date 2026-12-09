@@ -75,6 +75,19 @@
    - Install a systemd service to automatically start the application on system boot
    - Start the application as a systemd service
 
+## Deployment passwords
+
+`deploy.sh` opens one SSH connection and reuses it for transfers and remote commands. If you log in with a password, SSH asks once. The server can still ask for a separate `sudo` password: the privileged steps share one remote terminal, but the server's sudo timeout and policy still apply.
+
+To avoid the SSH password and leave only the server's sudo prompt, set up an SSH key once (use an existing key if you already have one):
+
+```bash
+ssh-keygen -t ed25519
+ssh-copy-id cameron@cameron-server
+ssh-add ~/.ssh/id_ed25519  # if using a passphrase and an SSH agent is running
+ssh cameron@cameron-server  # confirm key login before deploying
+```
+
 ## Auto-start Feature
 The application is set up to start automatically when the server boots up using systemd. The systemd service:
 - Runs the application in the background
