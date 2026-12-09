@@ -69,13 +69,6 @@ if ! ssh $SSH_OPTS -t $DESTINATION_SERVER "cd $DESTINATION_PATH && bash setup.sh
     exit 1
 fi
 
-# Verify the browser driver before installing or restarting the service.
-echo "Verifying Firefox and geckodriver..."
-if ! ssh $SSH_OPTS $DESTINATION_SERVER "command -v geckodriver && geckodriver --version && test -x /usr/bin/firefox && command -v xdg-settings"; then
-    echo "Error: Firefox or geckodriver is not available on the destination server. Exiting."
-    exit 1
-fi
-
 # Set up Python virtual environment and install dependencies
 echo "Setting up Python environment and installing dependencies..."
 if ! ssh $SSH_OPTS $DESTINATION_SERVER "cd $DESTINATION_PATH && \
@@ -87,10 +80,10 @@ if ! ssh $SSH_OPTS $DESTINATION_SERVER "cd $DESTINATION_PATH && \
     exit 1
 fi
 
-# Exercise the exact headless browser stack before changing the running service.
+# Test the server's Firefox and geckodriver before installing or restarting the service unit.
 echo "Running headless Selenium smoke test..."
 if ! ssh $SSH_OPTS $DESTINATION_SERVER "cd $DESTINATION_PATH && timeout 60s .venv/bin/python scripts/selenium_smoke_test.py"; then
-    echo "Error: Headless Firefox could not start through Selenium. Exiting."
+    echo "Error: Headless Firefox could not start through Selenium. Check the server's Firefox and GECKODRIVER_PATH. Exiting."
     exit 1
 fi
 

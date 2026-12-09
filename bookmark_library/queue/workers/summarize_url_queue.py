@@ -7,6 +7,7 @@ import aio_pika
 from bookmark_library.get_url_base_fields import get_url_base_fields
 from bookmark_library.get_url_summary_fields import get_url_summary_fields
 from bookmark_library.library_db.db_actions import get_url, update_record
+from bookmark_library.queue.messages import parse_summarize_message
 from bookmark_library.queue.queue_names import INGEST_URL_QUEUE_NAME, SUMMARIZE_URL_QUEUE_NAME
 from bookmark_library.queue.rabbitmq import publish_message
 
@@ -19,8 +20,10 @@ async def bookmark_manager_summarize_url_callback(message: aio_pika.IncomingMess
 
     This function will be called when a message is received from the queue."""
     try:
-        url = message.body.decode()
-        logger.info(f"Summarize received: {url}")
+        payload = parse_summarize_message(message.body)
+        url = payload["url"]
+        force = payload["force"]
+        logger.info(f"Summarize received: {url}{' (force)' if force else ''}")
 
         # Get URL from database
         url_obj = get_url(url)
@@ -37,6 +40,11 @@ async def bookmark_manager_summarize_url_callback(message: aio_pika.IncomingMess
                 new_urls = get_url_base_fields([url_obj])
                 url_obj = new_urls[0]
                 update_record(url_obj)
+
+                if force:
+                    # Clear the summary in memory only. The old summary stays in
+                    # the database until the new one is generated successfully.
+                    url_obj["summary"] = None
 
                 # Step 2: Get summary fields
                 logger.debug(f"Getting summary fields for {url}")

@@ -14,6 +14,7 @@
 * Paste your new urls into ingest.txt
 * Type bulk_ingest in the cli
 * Type `resummarize` to requeue URLs with a null title or summary
+* In the web UI, click `Resummarize` on a bookmark to regenerate its summary, then `Refresh` the table.
 * In a terminal window, run `python3 cli_app.py`
 * Type 'consume'. URLs will be consumed from ingest.txt and added to the database.
 * Check in the input/history file to version control.
@@ -26,6 +27,7 @@
 * rsync installed on both local and remote machines
 * Python 3 installed on the destination server
 * Sudo access on the destination server (for systemd service installation)
+* A working Firefox installation on the destination server. The service uses the server's Firefox as resolved by Selenium; no binary path is configured in the repo.
 
 ## Environment Setup
 1. Create an environment file (e.g., `.env` or `.env.production`) with the required configuration:
@@ -69,6 +71,7 @@
    - Transfer the application files to the destination server
    - Install system dependencies using `setup.sh`
    - Set up a Python virtual environment and install dependencies
+   - Verify that a fresh headless Selenium session starts using the server's Firefox and configured geckodriver
    - Install a systemd service to automatically start the application on system boot
    - Start the application as a systemd service
 

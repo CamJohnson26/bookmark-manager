@@ -14,7 +14,6 @@ from bookmark_library.page_crawler.wsj_login import (
     login_if_needed,
     reset_login_state,
 )
-from bookmark_library.page_crawler.firefox_binary import get_firefox_binary
 
 PAGE_LOAD_TIMEOUT = int(os.getenv("SELENIUM_PAGE_LOAD_TIMEOUT", "60"))
 HEADLESS = os.getenv("SELENIUM_HEADLESS", "true").lower() in {"1", "true", "yes"}
@@ -43,7 +42,6 @@ def _get_browser():
 
     os.makedirs(PROFILE_DIR, exist_ok=True)
     options = Options()
-    options.binary_location = get_firefox_binary()
     options.page_load_strategy = "normal"
     if HEADLESS:
         options.add_argument("-headless")

@@ -1,22 +1,24 @@
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from dotenv import load_dotenv
+
+PROJECT_DIR = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PROJECT_DIR))
 
 from selenium import webdriver
 from selenium.webdriver.firefox.options import Options
 from selenium.webdriver.firefox.service import Service
 
-from bookmark_library.page_crawler.firefox_binary import get_firefox_binary
 
-
+load_dotenv(PROJECT_DIR / ".env")
 driver_path = os.getenv("GECKODRIVER_PATH", "/usr/local/bin/geckodriver")
 options = Options()
-options.binary_location = get_firefox_binary()
 options.add_argument("-headless")
-service = Service(executable_path=driver_path, log_output=sys.stderr)
+service = Service(executable_path=driver_path, log_output=subprocess.STDOUT)
 browser = None
 
 try:

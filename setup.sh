@@ -6,7 +6,7 @@ set -euo pipefail
 sudo DEBIAN_FRONTEND=noninteractive apt-get update
 
 # General Build
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libxml2-dev libxslt-dev python3-dev python3-venv build-essential firefox xdg-utils
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libxml2-dev libxslt-dev python3-dev python3-venv build-essential xdg-utils
 
 # Psycopg
 sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libpq-dev
@@ -41,11 +41,6 @@ GECKODRIVER_URL="https://github.com/mozilla/geckodriver/releases/download/${GECK
 curl --fail --silent --show-error --location "$GECKODRIVER_URL" --output "$GECKODRIVER_ARCHIVE"
 tar --extract --gzip --file "$GECKODRIVER_ARCHIVE" --directory "$TEMP_DIR"
 sudo install --mode=0755 "$TEMP_DIR/geckodriver" /usr/local/bin/geckodriver
-
-if [ ! -x /usr/bin/firefox ]; then
-    echo "Firefox is required at /usr/bin/firefox but was not found" >&2
-    exit 1
-fi
 
 command -v geckodriver
 geckodriver --version
