@@ -1,6 +1,7 @@
 """This module contains the queue name and callback function
 """
 
+import json
 import logging
 import aio_pika
 
@@ -8,7 +9,11 @@ from bookmark_library.get_url_base_fields import get_url_base_fields
 from bookmark_library.get_url_summary_fields import get_url_summary_fields
 from bookmark_library.library_db.db_actions import get_url, update_record
 from bookmark_library.queue.messages import parse_summarize_message
-from bookmark_library.queue.queue_names import INGEST_URL_QUEUE_NAME, SUMMARIZE_URL_QUEUE_NAME
+from bookmark_library.queue.queue_names import (
+    EMBED_URL_QUEUE_NAME,
+    INGEST_URL_QUEUE_NAME,
+    SUMMARIZE_URL_QUEUE_NAME,
+)
 from bookmark_library.queue.rabbitmq import publish_message
 
 # Configure logging
@@ -51,6 +56,17 @@ async def bookmark_manager_summarize_url_callback(message: aio_pika.IncomingMess
                 new_urls = get_url_summary_fields([url_obj])
                 url_obj = new_urls[0]
                 update_record(url_obj)
+
+                if url_obj.get("summary") and url_obj.get("id") is not None:
+                    try:
+                        publish_message(
+                            json.dumps({"url_id": url_obj["id"], "force": False}),
+                            EMBED_URL_QUEUE_NAME,
+                        )
+                    except Exception as embed_pub_error:
+                        logger.warning(
+                            f"Saved summary for {url}, but failed queueing embedding: {embed_pub_error}"
+                        )
 
                 logger.info(f"Successfully updated summary info for {url}")
             except Exception as processing_error:

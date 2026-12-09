@@ -6,6 +6,7 @@ import concurrent.futures
 from threading import Event
 
 from bookmark_library.queue.rabbitmq import setup_rabbitmq
+from bookmark_library.queue.workers.embed_url_queue import get_bookmark_manager_embed_url_queue
 from bookmark_library.queue.workers.ingest_url_queue import get_bookmark_manager_ingest_url_queue
 from bookmark_library.queue.workers.summarize_url_queue import get_bookmark_manager_summarize_url_queue
 from bookmark_library.background_jobs.healthcheck import get_healthcheck_task
@@ -67,8 +68,9 @@ def initialize_queues_and_tasks(loop: asyncio.AbstractEventLoop):
     try:
         # Set up queues
         queues = [
-            get_bookmark_manager_ingest_url_queue(), 
-            get_bookmark_manager_summarize_url_queue()
+            get_bookmark_manager_ingest_url_queue(),
+            get_bookmark_manager_summarize_url_queue(),
+            get_bookmark_manager_embed_url_queue(),
         ]
 
         # Schedule the RabbitMQ setup function to run in the event loop

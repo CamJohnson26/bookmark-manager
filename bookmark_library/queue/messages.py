@@ -26,3 +26,45 @@ def parse_summarize_message(body: bytes) -> dict:
             return {"url": url, "force": bool(payload.get("force", False))}
 
     raise ValueError(f"Invalid summarize message: {raw!r}")
+
+
+def parse_embed_message(body: bytes) -> dict:
+    """Parse an embed queue message.
+
+    Supports:
+      - {"action": "sync", "force": false}
+      - {"url_id": 123, "force": false}
+      - {"url": "https://...", "force": false}
+      - plain URL string
+    """
+    raw = body if isinstance(body, str) else body.decode()
+
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        if raw.lstrip().startswith("{"):
+            raise ValueError(f"Invalid embed message: {raw!r}") from None
+        if raw.strip():
+            return {"action": "embed", "url": raw.strip(), "force": False}
+        raise ValueError(f"Invalid embed message: {raw!r}") from None
+
+    if isinstance(payload, str) and payload.strip():
+        return {"action": "embed", "url": payload.strip(), "force": False}
+
+    if isinstance(payload, dict):
+        force = payload.get("force", False)
+        if not isinstance(force, bool):
+            raise ValueError("Embed message force must be a boolean")
+        action = payload.get("action")
+        if action == "sync":
+            return {"action": "sync", "force": force}
+
+        url_id = payload.get("url_id")
+        if isinstance(url_id, int) and not isinstance(url_id, bool):
+            return {"action": "embed", "url_id": url_id, "force": force}
+
+        url = payload.get("url")
+        if isinstance(url, str) and url.strip():
+            return {"action": "embed", "url": url.strip(), "force": force}
+
+    raise ValueError(f"Invalid embed message: {raw!r}")

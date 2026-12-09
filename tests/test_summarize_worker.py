@@ -4,7 +4,7 @@ from unittest.mock import patch
 
 import psycopg2.pool
 
-with patch.object(psycopg2.pool, "SimpleConnectionPool"):
+with patch.object(psycopg2.pool, "ThreadedConnectionPool"):
     from bookmark_library.queue.workers import summarize_url_queue
 
 
@@ -55,7 +55,10 @@ class SummarizeWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(message.acked)
         self.assertIsNone(message.rejected)
-        publish.assert_not_called()
+        publish.assert_called_once_with(
+            json.dumps({"url_id": 1, "force": False}),
+            "bookmark_manager_embed_url",
+        )
         self.assertEqual(updates[0]["summary"], "old summary")
         self.assertEqual(updates[-1]["summary"], "new summary")
 
@@ -79,7 +82,10 @@ class SummarizeWorkerTests(unittest.IsolatedAsyncioTestCase):
 
         self.assertTrue(message.acked)
         self.assertIsNone(message.rejected)
-        publish.assert_not_called()
+        publish.assert_called_once_with(
+            json.dumps({"url_id": 1, "force": False}),
+            "bookmark_manager_embed_url",
+        )
 
 
 if __name__ == "__main__":

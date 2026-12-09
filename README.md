@@ -94,6 +94,23 @@ The application is set up to start automatically when the server boots up using 
 - Automatically restarts the application if it crashes
 - Logs output to the app.log file in the application directory
 
+## Bookmark embeddings
+
+Bookmark embeddings use `embeddinggemma` by default and the existing pgvector database. Bookmarks and the existing Stella book vectors use different models and cannot be compared directly. Configure `VECTOR_DATABASE_URL` in the worker's production environment; it must point to the same vector database as `worker-api`. Set `BOOKMARK_EMBEDDING_MODEL` consistently in both services to choose another model. The Ollama server must support `/api/embed` and have the selected model installed. The default model has been tested with 768-dimensional vectors; inspect a small sample of results before backfilling the full library. Summaries exceeding the model's context limit fail instead of being silently truncated.
+
+Before deploying the embedding worker or API, apply `bookmark_library/library_db/migrations/001_bookmark_summary_vectors.sql` to **the vector database**, not the bookmark database. Back up and verify the database target first. This is an additive migration.
+
+After deploying the worker, backfill from the server using its production environment:
+
+```bash
+cd ~/bookmark-manager
+.venv/bin/python scripts/backfill_bookmark_embeddings.py --dry-run
+.venv/bin/python scripts/backfill_bookmark_embeddings.py --limit 25
+.venv/bin/python scripts/backfill_bookmark_embeddings.py
+```
+
+The script skips current embeddings and recalculates missing or stale summaries. It does not automatically delete orphaned vectors. It reports failures and exits nonzero on error; it can be rerun. `--force` recalculates every eligible bookmark. The frontend's Update Embeddings action queues the same sync via RabbitMQ. Embedding counts are a useful coverage signal, not proof that every vector is current: a summary can change without changing the total.
+
 ## Health Checks
 The application includes a periodic health check system that pings an external healthcheck endpoint every 15 minutes. This helps monitor that the application is still running properly.
 
